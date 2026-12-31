@@ -85,6 +85,26 @@ Tests: `python3 tests/test_lightning_status.py`
 
 ---
 
+## 🌐 Web page (GET /status)
+
+Like the greenhouse and rain nodes, the lightning node can answer `GET :5000/status` with
+JSON (`{"node": "lightning-node", "fresh": true, "metrics": {"sensor", "storm_active",
+"strikes_today", "last_strike", "disturbers_last_hour", "noise_last_hour"}}`), plus a small
+page for people at `/`. `lightning_web.py` only reads the state file the main service writes
+once a minute, so it never touches the sensor. Read-only, home network / Tailscale / the Pi
+itself only, plain Python (no venv), its own service:
+
+```bash
+sudo cp ops/lightning-web.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lightning-web
+curl -s localhost:5000/status
+```
+
+`LIGHTNING_WEB_PORT` (5000) changes the port. Tests: `python3 tests/test_lightning_web.py`
+
+---
+
 ## 🔁 Never stuck off the node network
 
 It never stays stuck (2026-11-19, after the lightning node said "can't reach Chatty" for
