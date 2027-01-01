@@ -31,7 +31,6 @@ from error_handler import init_logging
 import urllib.request
 import urllib.error
 
-HAVE_NOAA = True
 
 
 def warn(msg: str, context: str = "") -> None:
@@ -246,97 +245,22 @@ class LightningSensor(AS3935_CLASS):
 
 NOAA_ENABLED = os.getenv("NOAA_ENABLED", "true").strip().lower() in ("1", "true", "yes", "y", "on")
 NOAA_REQUIRED = os.getenv("NOAA_REQUIRED", "true").strip().lower() in ("1", "true", "yes", "y", "on")
-NOAA_USER_AGENT = os.getenv("NOAA_USER_AGENT", "").strip()
-NOAA_LAT = os.getenv("NOAA_LAT", "").strip()
-NOAA_LON = os.getenv("NOAA_LON", "").strip()
-NOAA_CACHE_TTL_S = int(os.getenv("NOAA_CACHE_TTL_S", "600"))
-# How many hourly forecast periods to scan for thunder (was a fixed 18 hours).
-NOAA_FORECAST_HOURS = int(os.getenv("NOAA_FORECAST_HOURS", "3"))
 
-_NOAA_CACHE: Optional[Tuple[float, bool, str]] = None
+# The weather check lives in strike_check.py: it runs in a background thread
+# (never in the sensor loop), and the same answer decides both whether a strike
+# counts for Chatty and whether Bluesky may post. NOAA_USER_AGENT is optional now.
+from strike_check import AutoTune, Weather, count_since, judge  # noqa: E402
 
-
-def _noaa_get_json(url: str, user_agent: str, timeout_s: int = 8) -> dict:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": user_agent,
-            "Accept": "application/geo+json, application/json;q=0.9, */*;q=0.8",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        data = resp.read().decode("utf-8", errors="replace")
-    return json.loads(data)
+WEATHER = Weather.from_env()
 
 
 def noaa_storm_plausible() -> Tuple[Optional[bool], str]:
-    global _NOAA_CACHE
-
     if not NOAA_ENABLED:
         return None, "NOAA gating disabled (NOAA_ENABLED=false)."
-
-    if not HAVE_NOAA:
-        return None, "NOAA/urllib unavailable."
-
-    if not NOAA_USER_AGENT or not NOAA_LAT or not NOAA_LON:
-        return None, "Missing NOAA env (NOAA_USER_AGENT/NOAA_LAT/NOAA_LON)."
-
-    try:
-        lat = float(NOAA_LAT)
-        lon = float(NOAA_LON)
-    except ValueError:
-        return None, "NOAA_LAT/NOAA_LON not parseable as floats."
-
-    now = time.time()
-
-    if _NOAA_CACHE:
-        checked_at, ok, reason = _NOAA_CACHE
-        if now - checked_at <= NOAA_CACHE_TTL_S:
-            return ok, f"(cached) {reason}"
-
-    try:
-        points_url = f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}"
-        points = _noaa_get_json(points_url, NOAA_USER_AGENT)
-        props = (points or {}).get("properties") or {}
-        forecast_hourly_url = props.get("forecastHourly")
-
-        alerts_url = f"https://api.weather.gov/alerts/active?point={lat:.4f},{lon:.4f}"
-        alerts = _noaa_get_json(alerts_url, NOAA_USER_AGENT)
-        features = (alerts or {}).get("features") or []
-
-        alert_hit = False
-        for f in features:
-            p = (f or {}).get("properties") or {}
-            ev = (p.get("event") or "").lower()
-            if any(k in ev for k in ("severe thunderstorm", "thunderstorm", "tornado", "flash flood")):
-                alert_hit = True
-                break
-
-        forecast_hit = False
-        if forecast_hourly_url:
-            fh = _noaa_get_json(forecast_hourly_url, NOAA_USER_AGENT)
-            periods = ((fh or {}).get("properties") or {}).get("periods") or []
-            for per in periods[:NOAA_FORECAST_HOURS]:
-                short_fc = (per.get("shortForecast") or "").lower()
-                detailed_fc = (per.get("detailedForecast") or "").lower()
-                text = f"{short_fc} {detailed_fc}"
-                if any(k in text for k in ("thunderstorm", "t-storm", "tstorm", "lightning")):
-                    forecast_hit = True
-                    break
-
-        ok = bool(alert_hit or forecast_hit)
-        reason = (
-            "NOAA storm plausibility: POSITIVE (storm signals detected)."
-            if ok
-            else "NOAA storm plausibility: NEGATIVE (no storm signals detected)."
-        )
-        _NOAA_CACHE = (now, ok, reason)
-        return ok, reason
-
-    except urllib.error.HTTPError as e:
-        return None, f"NOAA HTTPError: {e.code} {getattr(e, 'reason', '')}".strip()
-    except Exception as e:
-        return None, f"NOAA check exception: {e}"
+    ok, reason = WEATHER.plausible()
+    if ok is None and WEATHER.configured:
+        ok, reason = WEATHER.check()  # blocking; only called off the sensor loop
+    return ok, f"NOAA storm plausibility: {reason}"
 
 
 NOAA_LOG_COOLDOWN_S = int(os.getenv("NOAA_LOG_COOLDOWN_S", "60"))
@@ -610,10 +534,23 @@ AS3935_MASK_DISTURBERS = (_env_bool("AS3935_MASK_DISTURBERS") or False)
 SENSOR_RETRY_S = int(os.getenv("AS3935_RETRY_S", "60"))
 SENSOR_MAX_ERRORS = 5  # consecutive read errors before we call it missing
 
+# Self-tuning (strike_check.AutoTune): starts from the settings above and
+# raises watchdog / spike rejection / noise floor while the chip keeps hearing
+# noise. Kept in sensor_tuning.json so a restart keeps what it learned.
+TUNER = AutoTune.from_env(AS3935_WATCHDOG, AS3935_SPIKE_REJECT, AS3935_NOISE_FLOOR)
+
 
 def _set_bits(s, register: int, mask: int, value: int) -> None:
     s.read_data()
     s.set_byte(register, (s.registers[register] & ~mask & 0xFF) | (value & mask))
+
+
+def apply_tuning(s) -> None:
+    """Write the current noise defenses to the chip (from TUNER)."""
+    lv = TUNER.levels
+    s.set_noise_floor(lv["noise_floor"])
+    _set_bits(s, 0x01, 0x0F, lv["watchdog"])      # WDTH
+    _set_bits(s, 0x02, 0x0F, lv["spike_reject"])  # SREJ
 
 
 _SENSOR_WARNED = False
@@ -640,11 +577,9 @@ def connect_sensor():
         s = LightningSensor(address=AS3935_ADDRESS, bus=1)
         s.read_data()
         s.set_indoors(AS3935_INDOORS)
-        s.set_noise_floor(AS3935_NOISE_FLOOR)
         s.calibrate(tun_cap=AS3935_TUN_CAP)
         s.set_min_strikes(AS3935_MIN_STRIKES)
-        _set_bits(s, 0x01, 0x0F, AS3935_WATCHDOG)      # WDTH
-        _set_bits(s, 0x02, 0x0F, AS3935_SPIKE_REJECT)  # SREJ
+        apply_tuning(s)
         s.set_mask_disturber(AS3935_MASK_DISTURBERS)
     except Exception as e:
         close_sensor(s)
@@ -657,10 +592,10 @@ def connect_sensor():
         return None
     _SENSOR_WARNED = False
     send_line(
-        f"AS3935 ready: indoors={AS3935_INDOORS} noise_floor={AS3935_NOISE_FLOOR} "
-        f"tun_cap={AS3935_TUN_CAP} min_strikes={AS3935_MIN_STRIKES} "
-        f"watchdog={AS3935_WATCHDOG} spike_reject={AS3935_SPIKE_REJECT} "
+        f"AS3935 ready: indoors={AS3935_INDOORS} tun_cap={AS3935_TUN_CAP} "
+        f"min_strikes={AS3935_MIN_STRIKES} {TUNER.describe()} "
         f"mask_disturbers={AS3935_MASK_DISTURBERS}"
+        + (" (self-tuned)" if TUNER.summary()["raised"] else "")
     )
     return s
 
@@ -675,6 +610,11 @@ NET_STATE = {
     "day": None,
     "disturbers": deque(maxlen=5000),  # timestamps
     "noise": deque(maxlen=5000),
+    # Strikes the check didn't believe (strike_check.judge). Kept apart so
+    # Chatty's strikes_today / last_strike only ever hold strikes that count.
+    "suspect_today": 0,
+    "last_suspect": None,
+    "suspects": deque(maxlen=2000),
 }
 _NET_LOCK = threading.Lock()
 
@@ -684,9 +624,11 @@ def _net_roll_day() -> None:
     if NET_STATE["day"] != today:
         NET_STATE["day"] = today
         NET_STATE["strikes_today"] = 0
+        NET_STATE["suspect_today"] = 0
 
 
-def net_note(kind: str, distance_km: Optional[int] = None, energy: Optional[int] = None) -> None:
+def net_note(kind: str, distance_km: Optional[int] = None, energy: Optional[int] = None,
+             reason: str = "") -> None:
     now = time.time()
     with _NET_LOCK:
         _net_roll_day()
@@ -698,8 +640,30 @@ def net_note(kind: str, distance_km: Optional[int] = None, energy: Optional[int]
                 "distance_mi": round(distance_km * 0.621371, 1) if distance_km is not None else None,
                 "energy": energy,
             }
+        elif kind == "suspect":
+            NET_STATE["suspect_today"] += 1
+            NET_STATE["suspects"].append(now)
+            NET_STATE["last_suspect"] = {
+                "ts": int(now),
+                "distance_km": distance_km,
+                "reason": reason,
+            }
         elif kind in ("disturber", "noise"):
             NET_STATE["disturbers" if kind == "disturber" else "noise"].append(now)
+
+
+def net_counts(seconds: float) -> Tuple[int, int, int]:
+    """(disturbers, noise alarms, suspect strikes) in the last `seconds`."""
+    now = time.time()
+    with _NET_LOCK:
+        return (count_since(NET_STATE["disturbers"], now, seconds),
+                count_since(NET_STATE["noise"], now, seconds),
+                count_since(NET_STATE["suspects"], now, seconds))
+
+
+def _weather_word() -> str:
+    ok, _ = WEATHER.plausible()
+    return {True: "storms likely", False: "no storms nearby"}.get(ok, "unknown")
 
 
 def net_state() -> dict:
@@ -713,6 +677,10 @@ def net_state() -> dict:
             "last_strike": NET_STATE["last_strike"],
             "disturbers_last_hour": sum(1 for t in NET_STATE["disturbers"] if now - t <= 3600),
             "noise_last_hour": sum(1 for t in NET_STATE["noise"] if now - t <= 3600),
+            "suspect_today": NET_STATE["suspect_today"],
+            "last_suspect": NET_STATE["last_suspect"],
+            "weather_check": _weather_word(),
+            "tuning": TUNER.summary(),
             "node_id": NODE_ID,
         }
 
@@ -844,10 +812,13 @@ def current_status_icon() -> str:
     return STATUS_IDLE
 
 
-def record_strike(distance_km: Optional[int], energy: int):
-    """Record a strike. distance_km is None when the sensor reports out of range."""
+def record_strike(distance_km: Optional[int], energy: int, counts: bool = True, reason: str = ""):
+    """Record a strike. distance_km is None when the sensor reports out of range.
+    A strike that doesn't count (strike_check.judge) goes only into the log,
+    marked "suspect", never into the storm history."""
     now = time.time()
-    STRIKE_HISTORY.append((now, distance_km, energy))
+    if counts:
+        STRIKE_HISTORY.append((now, distance_km, energy))
 
     # Persist structured telemetry for Chatty Node ingestion.
     try:
@@ -856,6 +827,8 @@ def record_strike(distance_km: Optional[int], energy: int):
             "distance_mi": round(distance_km * 0.621371, 1) if distance_km is not None else None,
             "energy": energy,
             "event": "strike",
+            "verdict": "confirmed" if counts else "suspect",
+            "why": reason,
             "node_id": NODE_ID,
             "region": NODE_REGION,
             "ts_iso": datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -941,6 +914,26 @@ def handle_storm_state():
                 LAST_SUMMARY_POSTED = now
 
 
+STATIC_LOG_EVERY_S = 10 * 60
+
+
+def tune_step() -> None:
+    """Once a minute: let the self-tuning raise (or, after a quiet week, lower)
+    the chip's noise defenses, and write them to the chip if they changed."""
+    d30, n30, s30 = net_counts(30 * 60)
+    ok, _ = WEATHER.plausible()
+    change = TUNER.step(time.time(), d30, n30, s30, storms_likely=ok is True)
+    if not change:
+        return
+    send_line(f"🔧 {change}")
+    if sensor is not None:
+        try:
+            apply_tuning(sensor)
+        except OSError as e:
+            warn(f"couldn't write the new tuning ({e!r}); it's used on the next reconnect",
+                 context="sensor")
+
+
 def main_loop():
     print_startup_banner()
     setup_rain_gauge()
@@ -959,17 +952,33 @@ def main_loop():
         send_line(f"NOAA gate: {noaa_reason}")
 
     global sensor
+    WEATHER.start()
+    if not WEATHER.configured:
+        send_line("Strike check: no NOAA_LAT/NOAA_LON, so strikes are judged by the sensor's "
+                  "noise alone. Add them to ~/.bluesky_env for the weather-service check.")
     if NODE_NET is not None:
         NODE_NET.start()
     if sensor is None:
         send_line("⚪ No AS3935 sensor right now. Staying online for the node network.")
     last_sensor_try = time.monotonic()
     read_errors = 0
+    last_tune = time.monotonic()
+    static = {"since": time.monotonic(), "disturber": 0, "noise": 0}
 
     while True:
         try:
             handle_storm_state()
             maybe_post_calm_summary()
+
+            if time.monotonic() - last_tune >= 60:
+                last_tune = time.monotonic()
+                tune_step()
+                if static["disturber"] or static["noise"]:
+                    if time.monotonic() - static["since"] >= STATIC_LOG_EVERY_S:
+                        send_line(f"🟢 Filtered out {static['disturber']} disturbers and "
+                                  f"{static['noise']} noise alarms in the last "
+                                  f"{int((time.monotonic() - static['since']) // 60)} min.")
+                        static.update(since=time.monotonic(), disturber=0, noise=0)
 
             if sensor is None:
                 if time.monotonic() - last_sensor_try >= SENSOR_RETRY_S:
@@ -1000,18 +1009,33 @@ def main_loop():
 
             if reason == 0:
                 pass
-            elif reason == 1:
-                net_note("noise")
-                send_line("🟢 Noise level too high (noise).")
-            elif reason == 4:
-                net_note("disturber")
-                send_line("🟢 Disturber detected — masking subsequent disturbers.")
+            elif reason in (1, 4):
+                # Noise / man-made disturbers: the chip already threw these out.
+                # Counted for the status page and the self-tuning; logged as a
+                # summary every few minutes instead of one line each (206 an
+                # hour flooded the journal on 2027-01-01).
+                kind = "noise" if reason == 1 else "disturber"
+                net_note(kind)
+                if static[kind] == 0 and static["disturber"] + static["noise"] == 0:
+                    static["since"] = time.monotonic()
+                    send_line("🟢 Noise level too high (noise)." if reason == 1
+                              else "🟢 Disturber detected (man-made noise, filtered out).")
+                static[kind] += 1
             elif reason == 8:
                 raw_dist = sensor.get_distance()  # km, or False when out of range
                 dist_km = None if raw_dist is False else raw_dist
                 dist_str = f"{dist_km} km" if dist_km is not None else "out of range"
                 energy = sensor.get_energy()
-                record_strike(dist_km, energy)
+                counts, why = judge(WEATHER.plausible(), net_counts(10 * 60)[0])
+                record_strike(dist_km, energy, counts=counts, reason=why)
+                if not counts:
+                    net_note("suspect", dist_km, reason=why)
+                    send_line(f"⚪ Strike at {dist_str} NOT counted (suspect: {why}).")
+                    if NODE_NET is not None:
+                        NODE_NET.publish_now()
+                    time.sleep(0.1)
+                    continue
+                send_line(f"⚡ Strike at {dist_str} counts ({why}).")
                 net_note("strike", dist_km, energy)
                 if NODE_NET is not None:
                     NODE_NET.publish_now()
