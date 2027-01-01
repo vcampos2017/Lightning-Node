@@ -37,7 +37,9 @@ PORT = int(os.getenv("LIGHTNING_WEB_PORT", "5000"))
 BIND = os.getenv("LIGHTNING_WEB_BIND", "0.0.0.0")
 STALE_SECONDS = 180          # the service writes its state every 60 s
 SHOWN = ("sensor", "storm_active", "strikes_today", "last_strike",
-         "disturbers_last_hour", "noise_last_hour")
+         "disturbers_last_hour", "noise_last_hour",
+         # strike_check.py: strikes not counted, the weather check, self-tuning
+         "suspect_today", "last_suspect", "weather_check", "tuning")
 TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
 
 
@@ -106,8 +108,21 @@ def page(s: dict, now: Optional[float] = None) -> str:
     if isinstance(last, dict) and last.get("ts"):
         far = f", about {last['distance_mi']} mi away" if last.get("distance_mi") is not None else ""
         rows.append(("Last strike", f"{_ago(now - float(last['ts']))}{far}"))
+    if m.get("suspect_today"):
+        rows.append(("Not counted today", f"{m['suspect_today']} suspect strikes"))
+        sus = m.get("last_suspect")
+        if isinstance(sus, dict) and sus.get("ts"):
+            rows.append(("Last one not counted",
+                         f"{_ago(now - float(sus['ts']))}: {sus.get('reason') or 'suspect'}"))
+    if m.get("weather_check"):
+        rows.append(("Weather service", str(m["weather_check"])))
     rows.append(("Disturbers, last hour", str(m.get("disturbers_last_hour", 0))))
     rows.append(("Noise, last hour", str(m.get("noise_last_hour", 0))))
+    tun = m.get("tuning")
+    if isinstance(tun, dict) and "watchdog" in tun:
+        rows.append(("Noise defenses", f"watchdog {tun['watchdog']}, spike reject "
+                     f"{tun.get('spike_reject')}, noise floor {tun.get('noise_floor')}"
+                     + (" (raised by self-tuning)" if tun.get("raised") else "")))
     body = "\n".join(f"<tr><th>{html.escape(a)}</th><td>{html.escape(b)}</td></tr>" for a, b in rows)
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="60">

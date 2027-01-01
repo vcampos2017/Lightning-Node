@@ -226,6 +226,8 @@ start_lightning.s
 # Lightning-Node local runtime / backup clutter
 posting_state.json
 posting_state.json.bak
+sensor_tuning.json
+sensor_tuning.json.tmp
 storm_summary.png
 Edit
 *.bak

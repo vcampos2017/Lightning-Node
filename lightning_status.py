@@ -108,8 +108,8 @@ def strikes_from_log(path=None, now=None):
             ts = float(ev.get("unix_ts"))
         except (ValueError, TypeError, AttributeError):
             continue
-        if ev.get("event", "strike") != "strike":
-            continue
+        if ev.get("event", "strike") != "strike" or ev.get("verdict") == "suspect":
+            continue  # suspect strikes (strike_check.py) never count
         if datetime.fromtimestamp(ts).date() == today:
             count += 1
         if last is None or ts >= last["ts"]:
@@ -293,6 +293,14 @@ def main():
         noise = state.get("disturbers_last_hour", 0) + state.get("noise_last_hour", 0)
         if noise:
             print(f"  Static:    {noise} false alarms in the last hour (filtered out)")
+        if state.get("suspect_today"):
+            sus = state.get("last_suspect") or {}
+            why = f", last: {sus['reason']}" if sus.get("reason") else ""
+            print(f"  Suspect:   {state['suspect_today']} strikes not counted today{why}")
+        tun = state.get("tuning") or {}
+        if tun.get("raised"):
+            print(f"  Tuning:    raised for noise (watchdog {tun.get('watchdog')}, "
+                  f"spike reject {tun.get('spike_reject')}, noise floor {tun.get('noise_floor')})")
     else:
         today, last = strikes_from_log(now=now)
         print(f"  Strikes:   {today} today (from the strike log)")

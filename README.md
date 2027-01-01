@@ -105,6 +105,48 @@ curl -s localhost:5000/status
 
 ---
 
+## 🧐 Is that strike real? (strike check + self-tuning)
+
+The AS3935 also hears pumps, fans, LED drivers and power bricks. In the greenhouse
+on a clear 2027-01-01 it reported 29 "strikes" at 1 km next to 206 disturbers an
+hour. `strike_check.py` now judges every strike before it counts:
+
+- **Weather service check** (api.weather.gov, free, no key; needs `NOAA_LAT` /
+  `NOAA_LON` in `~/.bluesky_env`, rounded to 2 decimals): every 10 minutes, in the
+  background, it looks for a thunderstorm / tornado / flash flood alert, thunder in
+  the next 3 hours of the hourly forecast, or thunder at the nearest weather station
+  right now. Storms likely: the strike counts. All quiet: it's marked *suspect*.
+- **Without the weather service** (no location, or offline): 10+ disturbers in the
+  last 10 minutes means something nearby is noisy, so the strike is suspect.
+
+Suspect strikes stay in `lightning_telemetry.jsonl` (with `"verdict"` and `"why"`)
+and on the status page ("Not counted today"), but never reach `strikes_today`,
+`last_strike` or `storm_active`, so Chatty never says "Boom!" for them and Bluesky
+never posts them. One honest limit: a surprise storm that no forecast, alert or
+station has seen yet is marked suspect until the next check sees it.
+
+**Self-tuning:** 30+ disturbers (or 3 suspect strikes) in 30 minutes raises the
+chip's watchdog threshold and spike rejection one step, at most every 30 minutes, up
+to `AS3935_AUTO_MAX` (8); repeated "noise level too high" raises the noise floor.
+Never during a storm the weather service sees. After a quiet week it steps back
+down. Kept in `sensor_tuning.json`; delete it to start over. The log now sums up
+disturbers every 10 minutes instead of one line each.
+
+**Antenna tuning:** the chip only tells lightning from noise well when its antenna
+resonates at 500 kHz. `as3935_tune.py` measures all 16 `AS3935_TUN_CAP` steps on the
+IRQ pin (GPIO 17) and picks the closest (service stopped first):
+
+```bash
+sudo systemctl stop lightning-bluesky
+.venv/bin/python as3935_tune.py --save
+sudo systemctl start lightning-bluesky
+```
+
+Try the weather check: `set -a; source ~/.bluesky_env; set +a; python3 strike_check.py`.
+Tests: `python3 tests/test_strike_check.py`
+
+---
+
 ## 🔁 Never stuck off the node network
 
 It never stays stuck (2026-11-19, after the lightning node said "can't reach Chatty" for
