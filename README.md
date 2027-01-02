@@ -105,6 +105,40 @@ curl -s localhost:5000/status
 
 ---
 
+## 📟 LCD screen (16x2, like the rain node)
+
+`lightning_display.py` drives a 16x2 character LCD on I2C, like the rain node's screen.
+It shows the node's name and address for 10 s after boot (handy for SSH), then a few
+seconds each: "No storm" or "STORM NEARBY" with strikes today, the last strike (how far,
+how long ago), and how many suspect strikes the noise filter kept out today; the name and
+address come back every third screen. Right after a new strike it says "ZAP!" with the
+distance and blinks the backlight twice. Suspect strikes never show as strikes.
+
+It only reads the state file the main service writes once a minute, so it never talks to
+the AS3935 (the screen shares I2C bus 1 with the sensor at a different address). Plain
+Python, no venv or libraries, its own service with a watchdog. Screens:
+
+- **pcf8574** (default): the common 16x2 LCD with a black I2C backpack, address `0x27`
+  (some are `0x3F`). Wire GND, VCC to 5V, SDA to pin 3, SCL to pin 5.
+- **adafruit**: an LCD on Adafruit's I2C/SPI character LCD backpack (MCP23008, `0x20`).
+
+Keep the screen and its wires a hand's width or more from the sensor's antenna: the
+AS3935 hears electrical noise.
+
+```bash
+i2cdetect -y 1
+python3 lightning_display.py --print
+sudo cp ops/lightning-display.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lightning-display
+```
+
+Another address or the Adafruit backpack: uncomment `LIGHTNING_LCD_ADDR` /
+`LIGHTNING_LCD_KIND` in the service file. `LIGHTNING_LCD_SECONDS` (5) per screen,
+`LIGHTNING_LCD_FLASH=0` stops the blink. Tests: `python3 tests/test_lightning_display.py`
+
+---
+
 ## 🧐 Is that strike real? (strike check + self-tuning)
 
 The AS3935 also hears pumps, fans, LED drivers and power bricks. In the greenhouse

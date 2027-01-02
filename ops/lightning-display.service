@@ -1,0 +1,29 @@
+[Unit]
+Description=Lightning node 16x2 LCD screen (read-only)
+After=local-fs.target network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=pi
+SupplementaryGroups=i2c
+WorkingDirectory=/home/pi/Lightning-Node
+Environment=PYTHONUNBUFFERED=1
+# The common I2C backpack (PCF8574) at 0x27 is the default. Other screens:
+# Environment=LIGHTNING_LCD_ADDR=0x3F
+# Environment=LIGHTNING_LCD_KIND=adafruit
+ExecStart=/usr/bin/python3 /home/pi/Lightning-Node/lightning_display.py
+# Restart on a crash; the watchdog restarts it if an I2C write hangs
+Restart=always
+RestartSec=5
+WatchdogSec=60
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
